@@ -68,23 +68,15 @@ func NewHook(config HookConfig, options ...redis.DialOption) (*RedisHook, error)
 
 // Fire is called when a log event is fired.
 func (hook *RedisHook) Fire(entry *logrus.Entry) error {
-	var msg interface{}
-
-	switch hook.LogstashFormat {
-	case "v0":
-		msg = createV0Message(entry, hook.AppName, hook.Hostname)
-	case "v1":
-		msg = createV1Message(entry, hook.AppName, hook.Hostname)
-	case "access":
-		msg = createAccessLogMessage(entry, hook.AppName, hook.Hostname)
-	default:
-		fmt.Println("Invalid LogstashFormat")
-	}
-
 	// Marshal into json message
-	js, err := json.Marshal(msg)
+	js, err := hook.marshalMessage(entry, encodeValue)
 	if err != nil {
-		return fmt.Errorf("error creating message for REDIS: %s", err)
+		// A field holds a value JSON cannot encode (a channel, a func, a cycle...).
+		// Rather than dropping the whole log line, send that value as text.
+		js, err = hook.marshalMessage(entry, encodeValueSafe)
+		if err != nil {
+			return fmt.Errorf("error creating message for REDIS: %s", err)
+		}
 	}
 
 	// get connection from pool
@@ -120,7 +112,59 @@ func (hook *RedisHook) Levels() []logrus.Level {
 	}
 }
 
-func createV0Message(entry *logrus.Entry, appName, hostname string) map[string]interface{} {
+func (hook *RedisHook) marshalMessage(entry *logrus.Entry, encode valueEncoder) ([]byte, error) {
+	var msg map[string]interface{}
+
+	switch hook.LogstashFormat {
+	case "v0":
+		msg = createV0Message(entry, hook.AppName, hook.Hostname, encode)
+	case "v1":
+		msg = createV1Message(entry, hook.AppName, hook.Hostname, encode)
+	case "access":
+		msg = createAccessLogMessage(entry, hook.AppName, hook.Hostname, encode)
+	default:
+		return nil, fmt.Errorf("unknown message format %q", hook.LogstashFormat)
+	}
+
+	return json.Marshal(msg)
+}
+
+// valueEncoder converts a field value from entry.Data into something
+// json.Marshal will encode meaningfully.
+type valueEncoder func(v interface{}) interface{}
+
+// encodeValue turns errors into their message: most error types have no
+// exported fields, so json.Marshal would otherwise encode them as {}.
+func encodeValue(v interface{}) interface{} {
+	if err, ok := v.(error); ok {
+		return err.Error()
+	}
+	return v
+}
+
+// encodeValueSafe is like encodeValue, but also replaces any value JSON
+// cannot encode with its fmt representation.
+func encodeValueSafe(v interface{}) interface{} {
+	v = encodeValue(v)
+	if _, err := json.Marshal(v); err != nil {
+		return fmt.Sprintf("%+v", v)
+	}
+	return v
+}
+
+// addFields copies entry.Data into dst. A field whose key is already set in
+// dst (such as "level" or "message") is stored as "fields.<key>" instead of
+// overwriting it, the same way logrus's JSONFormatter handles clashes.
+func addFields(dst map[string]interface{}, data logrus.Fields, encode valueEncoder) {
+	for k, v := range data {
+		if _, clash := dst[k]; clash {
+			k = "fields." + k
+		}
+		dst[k] = encode(v)
+	}
+}
+
+func createV0Message(entry *logrus.Entry, appName, hostname string, encode valueEncoder) map[string]interface{} {
 	m := make(map[string]interface{})
 	m["@timestamp"] = entry.Time.UTC().Format(time.RFC3339Nano)
 	m["@source_host"] = hostname
@@ -129,40 +173,32 @@ func createV0Message(entry *logrus.Entry, appName, hostname string) map[string]i
 	fields := make(map[string]interface{})
 	fields["level"] = entry.Level.String()
 	fields["application"] = appName
-
-	for k, v := range entry.Data {
-		fields[k] = v
-	}
+	addFields(fields, entry.Data, encode)
 	m["@fields"] = fields
 
 	return m
 }
 
-func createV1Message(entry *logrus.Entry, appName, hostname string) map[string]interface{} {
+func createV1Message(entry *logrus.Entry, appName, hostname string, encode valueEncoder) map[string]interface{} {
 	m := make(map[string]interface{})
 	m["@timestamp"] = entry.Time.UTC().Format(time.RFC3339Nano)
 	m["host"] = hostname
 	m["message"] = entry.Message
 	m["level"] = entry.Level.String()
 	m["application"] = appName
-	for k, v := range entry.Data {
-		m[k] = v
-	}
+	addFields(m, entry.Data, encode)
 
 	return m
 }
 
-func createAccessLogMessage(entry *logrus.Entry, appName, hostname string) map[string]interface{} {
+func createAccessLogMessage(entry *logrus.Entry, appName, hostname string, encode valueEncoder) map[string]interface{} {
 	m := make(map[string]interface{})
 	m["message"] = entry.Message
 	m["@source_host"] = hostname
 
 	fields := make(map[string]interface{})
 	fields["application"] = appName
-
-	for k, v := range entry.Data {
-		fields[k] = v
-	}
+	addFields(fields, entry.Data, encode)
 	m["@fields"] = fields
 
 	return m
